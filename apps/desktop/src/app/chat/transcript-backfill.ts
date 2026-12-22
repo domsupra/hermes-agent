@@ -701,12 +701,12 @@ export function olderPageReader(
   storedSessionId: string,
   scope: ProfileScope,
   page: null | Pick<SessionMessagesResponse, 'messages' | 'pagination'> | undefined
-): () => Promise<ChatMessage[]> {
+): () => Promise<ChatMessage[] | null> {
   let state = page ? tailStateFromPage(page) : undefined
 
   return async () => {
     if (!state?.possiblyTruncated) {
-      return []
+      return null
     }
 
     const usedCursor = Boolean(state.nextCursor)
@@ -714,6 +714,10 @@ export function olderPageReader(
       ? await getOlderSessionMessages(storedSessionId, scope, state.nextOffset, undefined, state.nextCursor)
       : await getOlderSessionMessages(storedSessionId, scope, state.nextOffset)
     state = tailStateFromPage(older, undefined, usedCursor ? state.nextOffset : undefined)
+
+    if (older.messages.length === 0 && !state.possiblyTruncated) {
+      return null
+    }
 
     return toChatMessages(older.messages)
   }
@@ -768,10 +772,10 @@ function oldestDurableRowId(messages: ChatMessage[]): number | undefined {
 export async function extendRefreshPageToOverlap(
   refreshedTail: ChatMessage[],
   previous: ChatMessage[],
-  readOlderPage: () => Promise<ChatMessage[]>,
+  readOlderPage: () => Promise<ChatMessage[] | null>,
   options?: OverlapExtendOptions
 ): Promise<ChatMessage[]> {
-  if (!refreshedTail.length || !previous.length) {
+  if (!refreshedTail.length) {
     return refreshedTail
   }
 
@@ -794,14 +798,27 @@ export async function extendRefreshPageToOverlap(
   const oldestPrevious = Math.min(...previousRowIds)
   const maxPages = options?.maxPages ?? REFRESH_OVERLAP_PAGE_LIMIT
   let frontierOldest = oldestDurableRowId(refreshedTail)
-  let extended = refreshedTail
+  const olderPages: ChatMessage[][] = []
+
+  // Older pages arrive newest-first; prepend each one so the joined result
+  // stays oldest-first, and a tool result split across a page boundary stays
+  // with the call that waits for it.
+  const collectOlderPages = (): ChatMessage[] =>
+    olderPages.reduce<ChatMessage[]>((held, olderPage) => {
+      const joined = joinBoundaryToolResults(olderPage, held)
+
+      return [...joined.existing, ...joined.newerPage]
+    }, refreshedTail)
+
+  const keepCollected = (): ChatMessage[] =>
+    shared && olderPages.length > 0 ? collectOlderPages() : refreshedTail
 
   for (let page = 0; page < maxPages; page += 1) {
     if (options?.shouldContinue && !options.shouldContinue()) {
       return refreshedTail
     }
 
-    let older: ChatMessage[]
+    let older: ChatMessage[] | null
 
     try {
       older = await readOlderPage()
@@ -811,11 +828,17 @@ export async function extendRefreshPageToOverlap(
       }
 
       // A refresh failure must retain today's newest-page behavior.
-      return shared ? extended : refreshedTail
+      return keepCollected()
     }
 
-    if (!older.length) {
-      return shared ? extended : refreshedTail
+    if (older === null) {
+      return keepCollected()
+    }
+
+    // A page whose raw rows all hydrated to hidden (e.g. heartbeat / NO_REPLY)
+    // is not exhausted; keep paging within maxPages and shouldContinue.
+    if (older.length === 0) {
+      continue
     }
 
     const pageOldest = oldestDurableRowId(older)
@@ -826,19 +849,21 @@ export async function extendRefreshPageToOverlap(
       frontierOldest = pageOldest
     }
 
-    extended = [...older, ...extended]
+    olderPages.push(older)
     shared ||= sharesPrevious(older)
 
-    if (shared && !cutsReplyItReplaces(extended, previous)) {
-      return extended
-    }
+    if (shared) {
+      const extended = collectOlderPages()
 
-    if (!shared && pageOldest < oldestPrevious) {
+      if (!cutsReplyItReplaces(extended, previous)) {
+        return extended
+      }
+    } else if (pageOldest !== undefined && pageOldest < oldestPrevious) {
       return refreshedTail
     }
   }
 
-  return shared ? extended : refreshedTail
+  return keepCollected()
 }
 
 export interface BackfillRequest {
